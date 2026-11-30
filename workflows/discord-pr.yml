@@ -1,0 +1,76 @@
+name: Discord PR notify
+on:
+  worflow_call:
+    inputs:
+      threads_id:
+        required: true
+        type: string
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: discord-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    steps:
+      -name: Post to discord
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          THREAD: ${{ inputs.threads_id }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.loign }}
+          MERGED: ${{ github.event.pull_request.merged }}
+          ACTOR: ${{ github.actor }}
+          REVIEWER: ${{ github.event.requested_reviewer.login || github.event.requested_team.name }}
+          REVIEW_STATE: ${{ github.event.review.state }}
+          REVIEW_BODY: ${{github.event.review.body }}
+        run: |
+          set - euo pipefail
+
+          EXTRA=""
+          case "$EVENT:$ACTION" in
+            pull_request:opened)             STATUS="Opened by **$PR_AUTHOR**" ;;
+            pull_request:reopened)           STATUS="Reopened by **$ACTOR**" ;;
+            pull_request:closed)
+              if [ "$MERGED" = true ]; then STATUS="Merged by **$ACTOR**"
+              else STATUS="Closed without merging by **$ACTOR**"; fi ;;
+            pull_request:ready_for_review)   STATUS="Ready for review" ;;
+            pull_request:converted_to_draft) STATUS="Back to draft" ;;
+            pull_request:review_requested)   STATUS="Review requested from **$REVIEWER**" ;;
+            pull_request_review:submitted)
+              case "$REVIEW_STATE" in
+                approved)          STATUS="Approved by **$ACTOR**" ;;
+                changes_requested) STATUS="Changes requested by **$ACTOR**" ;;
+                *)                 STATUS="Review comment by **$ACTOR**" ;;
+              esac
+              if [ -n "$REVIEW_BODY" ]; then EXTRA=$'\n'"> ${REVIEW_BODY:0:500}"; fi ;;
+            *) exit 0 ;;
+          esac
+
+          send() { curl -sS --fail-with-body -X "$1" -H 'Content-Type: application/json' -d "$2" "$3"; }
+          json() { jq -n --arg c "$1" '{content:$c, allowed_mentions:{parse:[]}}'; }
+
+          # Find this PR's card (its message ID is stored in a PR comment)
+          MSG_ID=$(gh api "repos/$REPO/issues/$PR_NUMBER/comments" --paginate \
+            --jq '.[].body | capture("discord-msg:(?<id>[0-9]+)").id' | head -n1 || true)
+
+          if [ -z "$MSG_ID" ]; then
+            CARD="**#$PR_NUMBER · $PR_TITLE**"$'\n'"<$PR_URL>"$'\n\n'"$STATUS"
+            MSG_ID=$(send POST "$(json "$CARD")" "$WEBHOOK?thread_id=$THREAD&wait=true" | jq -r .id)
+            gh api "repos/$REPO/issues/$PR_NUMBER/comments" \
+              -f body="Discord message linked <!-- discord-msg:$MSG_ID -->" >/dev/null
+            exit 0
+          fi
+
+          # Add this event to the card
+          CARD=$(curl -sS --fail-with-body "$WEBHOOK/messages/$MSG_ID?thread_id=$THREAD" | jq -r .content)
+          NEW="$CARD"$'\n'"$STATUS"
+          if [ ${#NEW} -le 2000 ]; then
+            send PATCH "$(json "$NEW")" "$WEBHOOK/messages/$MSG_ID?thread_id=$THREAD" >/dev/null
+          fi
