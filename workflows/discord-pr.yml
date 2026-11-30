@@ -1,8 +1,8 @@
 name: Discord PR notify
 on:
-  worflow_call:
+  workflow_call:
     inputs:
-      threads_id:
+      thread_id:
         required: true
         type: string
 
@@ -13,10 +13,10 @@ jobs:
       group: discord-${{ github.repository }}-${{ github.event.pull_request.number }}
       cancel-in-progress: false
     steps:
-      -name: Post to discord
+      - name: Post to Discord
         env:
           WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-          THREAD: ${{ inputs.threads_id }}
+          THREAD: ${{ inputs.thread_id }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           EVENT: ${{ github.event_name }}
@@ -24,14 +24,14 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_URL: ${{ github.event.pull_request.html_url }}
-          PR_AUTHOR: ${{ github.event.pull_request.user.loign }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           MERGED: ${{ github.event.pull_request.merged }}
           ACTOR: ${{ github.actor }}
           REVIEWER: ${{ github.event.requested_reviewer.login || github.event.requested_team.name }}
           REVIEW_STATE: ${{ github.event.review.state }}
-          REVIEW_BODY: ${{github.event.review.body }}
+          REVIEW_BODY: ${{ github.event.review.body }}
         run: |
-          set - euo pipefail
+          set -euo pipefail
 
           EXTRA=""
           case "$EVENT:$ACTION" in
@@ -61,6 +61,7 @@ jobs:
             --jq '.[].body | capture("discord-msg:(?<id>[0-9]+)").id' | head -n1 || true)
 
           if [ -z "$MSG_ID" ]; then
+            # First event for this PR: create the card in the repo's post
             CARD="**#$PR_NUMBER · $PR_TITLE**"$'\n'"<$PR_URL>"$'\n\n'"$STATUS"
             MSG_ID=$(send POST "$(json "$CARD")" "$WEBHOOK?thread_id=$THREAD&wait=true" | jq -r .id)
             gh api "repos/$REPO/issues/$PR_NUMBER/comments" \
@@ -74,3 +75,8 @@ jobs:
           if [ ${#NEW} -le 2000 ]; then
             send PATCH "$(json "$NEW")" "$WEBHOOK/messages/$MSG_ID?thread_id=$THREAD" >/dev/null
           fi
+
+          # Post a short message linking to the card, so people get notified
+          GUILD=$(curl -sS --fail-with-body "$WEBHOOK" | jq -r .guild_id)
+          NOTE="**#$PR_NUMBER** $STATUS$EXTRA"$'\n'"↪ https://discord.com/channels/$GUILD/$THREAD/$MSG_ID"
+          send POST "$(json "$NOTE")" "$WEBHOOK?thread_id=$THREAD" >/dev/null
