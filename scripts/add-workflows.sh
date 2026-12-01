@@ -6,9 +6,10 @@
 #   ./add-workflows.sh repos.txt           # dry run: only shows what would happen
 #   ./add-workflows.sh repos.txt --apply   # actually does it
 #
-# For each repo: commits the files to the repo's default branch. If that's not
-# allowed (branch protection), it opens a PR instead. Files that already exist
-# are skipped, so it's safe to run again (e.g. after setting up more Discord threads).
+# For each repo: puts the files on the branch add-org-workflows and opens a PR
+# into the repo's default branch. Files already on the default branch are skipped,
+# and an open PR is reused, so it's safe to run again (e.g. after setting up more
+# Discord threads).
 # Lines in repos.txt starting with # are ignored.
 
 ORG=zurich-uas-racing
@@ -77,29 +78,24 @@ while read -r repo; do
   fi
 
   if [[ "$APPLY" != --apply ]]; then
-    echo "WOULD $repo: ${todo[*]} (commit to $default, or PR if protected)"; continue
+    echo "WOULD $repo: ${todo[*]} (PR into $default)"; continue
   fi
 
-  branch=$default
+  sha=$(gh api "repos/$ORG/$repo/git/ref/heads/$default" -q .object.sha 2>/dev/null) \
+    || { echo "FAIL  $repo (can't read $default)"; continue; }
+  gh api -X POST "repos/$ORG/$repo/git/refs" \
+    -f ref="refs/heads/$PR_BRANCH" -f sha="$sha" >/dev/null 2>&1 # may already exist from an earlier run
+
   for f in "${todo[@]}"; do
     if [[ $f == inherit ]]; then path=$INHERIT_PATH content=$INHERIT_CONTENT msg=$INHERIT_MSG
     else path=$DISCORD_PATH content=$DISCORD_CONTENT msg=$DISCORD_MSG; fi
-
-    if [[ $branch == "$default" ]] && ! put_file "$repo" "$branch" "$path" "$content" "$msg"; then
-      sha=$(gh api "repos/$ORG/$repo/git/ref/heads/$default" -q .object.sha 2>/dev/null) \
-        || { echo "FAIL  $repo (can't read $default)"; continue 2; }
-      gh api -X POST "repos/$ORG/$repo/git/refs" \
-        -f ref="refs/heads/$PR_BRANCH" -f sha="$sha" >/dev/null 2>&1
-      branch=$PR_BRANCH
-    fi
-    if [[ $branch == "$PR_BRANCH" ]]; then
-      has_file "$repo" "$branch" "$path" || put_file "$repo" "$branch" "$path" "$content" "$msg" \
-        || echo "      $repo: commit of $f to $PR_BRANCH failed"
-    fi
+    has_file "$repo" "$PR_BRANCH" "$path" || put_file "$repo" "$PR_BRANCH" "$path" "$content" "$msg" \
+      || { echo "FAIL  $repo (commit of $f to $PR_BRANCH failed)"; continue 2; }
   done
 
-  if [[ $branch == "$default" ]]; then
-    echo "DONE  $repo: ${todo[*]} (committed to $default)"
+  existing=$(gh pr list -R "$ORG/$repo" -H "$PR_BRANCH" --state open --json url -q '.[0].url' 2>/dev/null)
+  if [[ -n "$existing" ]]; then
+    echo "PR    $repo: ${todo[*]} $existing (already open, updated)"
   elif url=$(gh pr create -R "$ORG/$repo" -B "$default" -H "$PR_BRANCH" \
       -t "Add org workflows (${todo[*]})" -b "$PR_BODY" 2>&1); then
     echo "PR    $repo: ${todo[*]} $url"
