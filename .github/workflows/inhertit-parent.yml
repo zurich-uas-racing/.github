@@ -1,0 +1,101 @@
+name: Inherit from parent issue
+# Copies attributes from a sub-issue's parent onto the sub-issue.
+# Only fills what the sub-issue doesn't have yet; never overwrites.
+#   - labels, milestone   (only when parent is in the same repo)
+#   - issue type
+#   - project fields (Priority, Iteration, ...) except the ones in skip_fields
+on:
+  workflow_call:
+    inputs:
+      skip_fields:
+        description: Comma-separated project fields that are NOT inherited
+        type: string
+        default: Status
+
+jobs:
+  inherit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        env:
+          SKIP_FIELDS: ${{ inputs.skip_fields }}
+        with:
+          # Fine-grained PAT: org Projects read/write + repo Issues read/write
+          # Token expires 1. Dez 2027
+          github-token: ${{ secrets.PROJECT_TOKEN }}
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const num = context.payload.issue.number;
+            const skip = new Set(['Title', ...process.env.SKIP_FIELDS.split(',').map(s => s.trim()).filter(Boolean)]);
+            const gql = (q, vars) => github.graphql(q, { ...vars, headers: { 'GraphQL-Features': 'issue_types,sub_issues' } });
+
+            const FIELD = `field { ... on ProjectV2FieldCommon { id name } }`;
+            const ITEMS = `projectItems(first: 20) { nodes { id project { id } fieldValues(first: 50) { nodes {
+              ... on ProjectV2ItemFieldSingleSelectValue { optionId ${FIELD} }
+              ... on ProjectV2ItemFieldIterationValue { iterationId ${FIELD} }
+              ... on ProjectV2ItemFieldNumberValue { number ${FIELD} }
+              ... on ProjectV2ItemFieldDateValue { date ${FIELD} }
+              ... on ProjectV2ItemFieldTextValue { text ${FIELD} }
+            } } } }`;
+            const ATTRS = `id issueType { id } milestone { number } labels(first: 50) { nodes { name } } ${ITEMS}`;
+            const query = `query($owner: String!, $repo: String!, $num: Int!) {
+              repository(owner: $owner, name: $repo) { issue(number: $num) {
+                ${ATTRS}
+                parent { number repository { nameWithOwner } ${ATTRS} }
+              } } }`;
+
+            let issue;
+            for (let i = 0; i < 6; i++) {
+              issue = (await gql(query, { owner, repo, num })).repository.issue;
+              if (issue.parent) break;
+              await new Promise(r => setTimeout(r, 10000));
+            }
+            const parent = issue.parent;
+            if (!parent) { core.info('No parent issue, nothing to inherit.'); return; }
+            core.info(`Parent: ${parent.repository.nameWithOwner}#${parent.number}`);
+
+            if (parent.repository.nameWithOwner === `${owner}/${repo}`) {
+              const have = new Set(issue.labels.nodes.map(l => l.name));
+              const labels = parent.labels.nodes.map(l => l.name).filter(n => !have.has(n));
+              if (labels.length) {
+                await github.rest.issues.addLabels({ owner, repo, issue_number: num, labels });
+                core.info(`Labels: ${labels.join(', ')}`);
+              }
+              if (!issue.milestone && parent.milestone) {
+                await github.rest.issues.update({ owner, repo, issue_number: num, milestone: parent.milestone.number });
+                core.info('Milestone copied');
+              }
+            }
+
+            if (!issue.issueType && parent.issueType) {
+              await gql(`mutation($i: ID!, $t: ID!) { updateIssueIssueType(input: { issueId: $i, issueTypeId: $t }) { clientMutationId } }`,
+                { i: issue.id, t: parent.issueType.id });
+              core.info('Issue type copied');
+            }
+
+            const toValue = v =>
+              v.optionId ? { singleSelectOptionId: v.optionId } :
+              v.iterationId ? { iterationId: v.iterationId } :
+              v.number != null ? { number: v.number } :
+              v.date ? { date: v.date } :
+              v.text != null ? { text: v.text } : null;
+
+            for (const pItem of parent.projectItems.nodes) {
+              const projectId = pItem.project.id;
+              const subItem = issue.projectItems.nodes.find(n => n.project.id === projectId);
+              const itemId = subItem ? subItem.id : (await gql(
+                `mutation($p: ID!, $c: ID!) { addProjectV2ItemById(input: { projectId: $p, contentId: $c }) { item { id } } }`,
+                { p: projectId, c: issue.id })).addProjectV2ItemById.item.id;
+              const filled = new Set((subItem?.fieldValues.nodes ?? []).filter(v => v.field).map(v => v.field.id));
+
+              for (const v of pItem.fieldValues.nodes) {
+                if (!v.field || skip.has(v.field.name) || filled.has(v.field.id)) continue;
+                const value = toValue(v);
+                if (!value) continue;
+                await gql(`mutation($p: ID!, $i: ID!, $f: ID!, $v: ProjectV2FieldValue!) {
+                  updateProjectV2ItemFieldValue(input: { projectId: $p, itemId: $i, fieldId: $f, value: $v }) { clientMutationId } }`,
+                  { p: projectId, i: itemId, f: v.field.id, v: value });
+                core.info(`Project field copied: ${v.field.name}`);
+              }
+            }
